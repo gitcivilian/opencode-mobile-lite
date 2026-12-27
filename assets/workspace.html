@@ -1,0 +1,720 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>OpenCode Workspace</title>
+<style>
+:root { font: 16px/1.45 system-ui, sans-serif; color-scheme: light dark; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: .65rem; background: Canvas; color: CanvasText; }
+nav, .row { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; }
+[hidden] { display: none !important; }
+#workspace-bar { position: sticky; top: 0; background: Canvas; padding-bottom: .6rem; z-index: 1; }
+#request-banner { margin-top: .35rem; font-weight: bold; }
+#chat-requests { max-height: 42vh; overflow-y: auto; overscroll-behavior: contain; margin-top: .25rem; border: 1px solid GrayText; padding: 0 .5rem .5rem; }
+.answer-choice { min-height: 44px; display: flex; align-items: center; gap: .5rem; }
+button, input, textarea, select { font: inherit; }
+button { min-height: 44px; padding: .5rem .65rem; border: 1px solid GrayText; border-radius: .5rem; background: Canvas; color: CanvasText; }
+nav button[aria-pressed=true] { background: CanvasText; color: Canvas; }
+input:not([type=checkbox]):not([type=radio]), textarea, select { max-width: 100%; padding: .45rem; }
+textarea { width: 100%; resize: vertical; }
+label { display: block; margin: .35rem 0; }
+article { padding: .55rem 0; border-bottom: 1px solid GrayText; overflow-wrap: anywhere; }
+article > button:first-child { width: 100%; text-align: left; }
+h1 { font-size: 1.25rem; margin: .65rem 0; overflow-wrap: anywhere; }
+h2 { font-size: 1.03rem; margin: .35rem 0; }
+p { margin: .35rem 0; }
+small { display: block; overflow-wrap: anywhere; margin: .3rem 0; }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-message { content-visibility: auto; contain-intrinsic-size: auto 6rem; }
+img { display: block; max-width: 100%; max-height: 70vh; object-fit: contain; }
+.danger { color: #b52a2a; } @media (prefers-color-scheme: dark) { .danger { color: #ff9292; } }
+</style>
+</head>
+<body>
+<div id="workspace-bar">
+<nav aria-label="Workspace"><button id="sessions">Sessions</button><button id="projects">Projects</button><button id="requests">Requests</button></nav>
+<button id="request-banner" type="button" aria-controls="chat-requests" aria-expanded="false" hidden></button>
+<section id="chat-requests" aria-label="Pending requests in this chat" hidden></section>
+<div id="answer-status" role="status"></div>
+</div>
+<div id="status" role="status"></div>
+<main id="page"></main>
+<script>
+'use strict';
+const page = document.querySelector('#page');
+const status = document.querySelector('#status');
+const requestBanner = document.querySelector('#request-banner');
+const approvals = document.querySelector('#chat-requests');
+const answerStatus = document.querySelector('#answer-status');
+function answerHint(text, error = false) {
+  answerStatus.textContent = text;
+  answerStatus.className = error ? 'danger' : '';
+}
+function expandRequests(expand) {
+  approvals.hidden = !expand;
+  requestBanner.setAttribute('aria-expanded', String(expand));
+}
+const tabs = ['sessions', 'projects', 'requests'];
+let screen = 'sessions', revision = 0, project = null, session = null, requestDirectory = '', search = '', folderPath = '';
+let active = !document.hidden, chatLive = null;
+window.workspaceBack = () => {
+  if (screen === 'chat') show('sessions');
+  else if (screen === 'folders') show('projects');
+  else if (screen !== 'sessions' || project) { project = null; search = ''; show('sessions'); }
+  else return false;
+  return true;
+};
+window.setWorkspaceActive = value => {
+  active = value;
+  chatLive?.(active && !document.hidden);
+};
+document.addEventListener('visibilitychange', () => chatLive?.(active && !document.hidden));
+const readCache = new Map();
+let cacheVersion = 0;
+
+function readTtl(path) {
+  if (path === '/api/project') return 60_000;
+  if (path.startsWith('/api/session?')) return 15_000;
+  if (/^\/api\/session\/[^/?]+\/message\?/.test(path)) return 10_000;
+  return 0; // Never cache approvals, questions, or other live state.
+}
+function invalidateReads() { readCache.clear(); cacheVersion++; }
+function refreshWorkspace() { invalidateReads(); show(screen); }
+
+function node(tag, text, parent) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (parent) parent.append(el);
+  return el;
+}
+function button(parent, label, click) {
+  const el = node('button', label, parent);
+  el.type = 'button';
+  el.onclick = click;
+  return el;
+}
+function group(parent) { const el = node('div', null, parent); el.className = 'row'; return el; }
+function hint(text, error = false) { status.textContent = text; status.className = error ? 'danger' : ''; }
+function pathFor(id) { return '/api/session/' + encodeURIComponent(id); }
+function locationQuery(directory) { return new URLSearchParams(directory ? {'location[directory]': directory} : {}); }
+function projectName(p) { return p.name || p.canonical.split(/[\\/]/).filter(Boolean).pop() || p.canonical; }
+function message(err) {
+  if (err.status === 401 || err.status === 403) return 'Sign-in is no longer valid. Use Connection and paste a new link from the Windows panel.';
+  if (err.status === 404 || err.status === 409) return 'This item may have changed on the laptop. Refresh and check again.';
+  if (err.status === 400 || err.status === 422) return 'OpenCode did not accept this entry. Check the values and try again.';
+  if (err.code === 'image-read') return 'Could not read the image. Try selecting it again.';
+  return 'Could not load or update OpenCode. Check that the metered stream is running, then refresh.';
+}
+async function api(path, body, fresh = false, expectedStatus) {
+  const ttl = body === undefined && !fresh ? readTtl(path) : 0;
+  if (body !== undefined) invalidateReads();
+  const version = cacheVersion;
+  const cached = ttl && readCache.get(path);
+  if (cached && performance.now() < cached.until) {
+    readCache.delete(path);
+    readCache.set(path, cached);
+    return cached.data;
+  }
+  if (cached) readCache.delete(path);
+  const options = { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: undefined };
+  const timer = new AbortController();
+  options.signal = timer.signal;
+  const timeout = setTimeout(() => timer.abort(), 18000);
+  if (body !== undefined) Object.assign(options, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  try {
+    const res = await fetch(path, options);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) invalidateReads();
+      const error = new Error(); error.status = res.status; throw error;
+    }
+    if (expectedStatus && res.status !== expectedStatus) throw new Error('Unexpected OpenCode response');
+    if (res.status === 204 || !res.headers.get('content-type')?.includes('json')) return null;
+    if (!ttl) return await res.json();
+    const text = await res.text();
+    const data = JSON.parse(text);
+    if (text.length <= 65_536 && version === cacheVersion) {
+      if (readCache.size >= 16 && !readCache.has(path)) readCache.delete(readCache.keys().next().value);
+      readCache.set(path, { data, until: performance.now() + ttl });
+    }
+    return data;
+  } finally {
+    clearTimeout(timeout);
+    if (body !== undefined) invalidateReads();
+  }
+}
+function run(el, work, done) {
+  const generation = revision;
+  const controls = el.closest('article') || el.form || el;
+  const disabled = Array.from(controls.querySelectorAll('button:not(:disabled)'));
+  if (!el.disabled && !disabled.includes(el)) disabled.push(el);
+  disabled.forEach(b => b.disabled = true);
+  hint('Working…');
+  Promise.resolve().then(work).then(result => {
+    if (generation === revision) { hint(''); if (done) done(result); }
+  }).catch(err => { if (generation === revision) hint(message(err), true); })
+    .finally(() => disabled.forEach(b => b.disabled = false));
+}
+function show(name) {
+  chatLive?.(false);
+  chatLive = null;
+  requestBanner.hidden = true;
+  requestBanner.onclick = null;
+  answerHint('');
+  expandRequests(false);
+  approvals.replaceChildren();
+  screen = name;
+  const current = ++revision;
+  page.replaceChildren();
+  for (const tab of tabs) document.querySelector('#' + tab).setAttribute('aria-pressed', String(tab === name || (name === 'chat' && tab === 'sessions') || (name === 'folders' && tab === 'projects')));
+  hint('Loading…');
+  const render = { sessions: listSessions, projects: listProjects, folders: browseFolders, chat: chat, requests: requests }[name];
+  render(current).then(() => { if (current === revision) hint(''); })
+    .catch(err => { if (current === revision) hint(message(err), true); });
+}
+function header(title) { node('h1', title, page); const row = group(page); button(row, 'Refresh', refreshWorkspace); return row; }
+function viewChat(item) { session = item; if (item.location?.directory) requestDirectory = item.location.directory; show('chat'); }
+
+async function listSessions(current) {
+  const row = header(project ? projectName(project) + ' sessions' : 'Laptop sessions');
+  if (project) {
+    button(row, 'All sessions', () => { project = null; search = ''; show('sessions'); });
+    button(row, 'New chat', e => run(e.currentTarget, () => api('/api/session', { location: { directory: project.canonical } }), r => viewChat(r.data)));
+  }
+  const form = node('form', null, page);
+  const input = node('input', null, group(form)); input.type = 'search'; input.placeholder = 'Find a chat'; input.setAttribute('aria-label', 'Find a chat'); input.value = search;
+  const submit = node('button', 'Search', input.parentNode); submit.type = 'submit';
+  form.onsubmit = e => { e.preventDefault(); search = input.value.trim(); show('sessions'); };
+  const results = node('div', null, page);
+  async function load(cursor) {
+    const params = new URLSearchParams({ limit: '35', order: 'desc' });
+    if (project) params.set(project.id === 'global' ? 'directory' : 'project', project.id === 'global' ? project.canonical : project.id);
+    if (search) params.set('search', search);
+    if (cursor) params.set('cursor', cursor);
+    return api('/api/session?' + params);
+  }
+  function append(result) {
+    for (const item of result.data) {
+      const card = node('article', null, results);
+      button(card, item.title || 'Untitled chat', () => viewChat(item));
+      if (item.location?.directory) node('small', item.location.directory, card);
+    }
+    if (result.cursor?.next) button(results, 'More sessions', e => {
+      const el = e.currentTarget;
+      run(el, () => load(result.cursor.next), more => { el.remove(); append(more); });
+    });
+  }
+  const result = await load();
+  if (current !== revision) return;
+  if (!result.data.length) node('p', 'No sessions found. Choose a project to start a new chat.', results);
+  append(result);
+}
+
+async function listProjects(current) {
+  const row = header('Laptop projects');
+  button(row, 'Add project', () => { folderPath = project?.canonical || ''; show('folders'); });
+  const projects = await api('/api/project');
+  if (current !== revision) return;
+  const data = [...savedFolders().filter(folder => !projects.some(p => p.canonical === folder)).map(p => ({id:'global', canonical:p})), ...projects];
+  if (!data.length) node('p', 'No projects found.', page);
+  for (const p of data) {
+    const card = node('article', null, page);
+    button(card, projectName(p), () => openProject(p));
+    node('small', p.canonical, card);
+  }
+}
+
+function openProject(p) { project = p; search = ''; requestDirectory = p.canonical; show('sessions'); }
+function savedFolders() {
+  try {
+    const value = JSON.parse(localStorage.getItem('lite-folders') || '[]');
+    return Array.isArray(value) ? value.filter(x => typeof x === 'string' && x) : [];
+  } catch { return []; }
+}
+async function browseFolders(current) {
+  const row = header('Choose a laptop folder');
+  button(row, 'Cancel', () => show('projects'));
+  const form = node('form', null, page);
+  const path = node('input', null, node('label', 'Laptop folder path ', form));
+  path.value = folderPath;
+  const go = node('button', 'Go', form); go.type = 'submit';
+  form.onsubmit = e => { e.preventDefault(); folderPath = path.value.trim(); show('folders'); };
+  const results = node('div', null, page);
+  const result = await api('/api/fs/list?' + locationQuery(folderPath));
+  if (current !== revision) return;
+  const directory = result.location.directory;
+  path.value = folderPath = directory;
+  const windows = /^(?:[a-z]:|\\\\)/i.test(directory);
+  const root = windows ? (directory.match(/^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/]?)/i)?.[0] || directory) : '/';
+  if (directory.length > root.length) button(row, 'Up one folder', () => {
+    const clean = directory.replace(/[\\/]+$/, '');
+    folderPath = clean.slice(0, Math.max(clean.lastIndexOf('\\'), clean.lastIndexOf('/'))) || root;
+    if (folderPath.length < root.length) folderPath = root;
+    show('folders');
+  });
+  button(row, 'Use this folder', () => {
+    try { localStorage.setItem('lite-folders', JSON.stringify([directory, ...savedFolders().filter(p => p !== directory)].slice(0, 40))); }
+    catch { /* The folder can still be opened this time. */ }
+    openProject({id:'global', canonical:directory});
+  });
+  const folders = result.data.filter(entry => entry.type === 'directory').map(entry => entry.path.split(/[\\/]/).filter(Boolean).pop()).filter(Boolean);
+  folders.sort((a, b) => a.localeCompare(b));
+  if (!folders.length) node('p', 'No subfolders.', results);
+  function append(start) {
+    const next = Math.min(start + 40, folders.length);
+    for (const name of folders.slice(start, next)) {
+      const card = node('article', null, results);
+      button(card, name, () => {
+        folderPath = directory.replace(/[\\/]+$/, '') + (windows ? '\\' : '/') + name;
+        show('folders');
+      });
+    }
+    if (next < folders.length) button(results, 'More folders', e => { e.currentTarget.remove(); append(next); });
+  }
+  append(0);
+}
+
+async function chat(current) {
+  const id = session.id, base = pathFor(id);
+  const row = header(session.title || 'Chat');
+  button(row, 'Back to sessions', () => show('sessions'));
+  const activity = node('small', '', page);
+  const requestNotice = node('small', '', page);
+  requestNotice.hidden = true;
+  const log = node('section', null, page);
+  const preview = node('p', '', page);
+  preview.className = 'text';
+  const composer = node('form', null, page);
+  const messagesById = new Map();
+  let pending = '', pendingId, previewTimer, queueTimer, stream, stop, busy = false, changes = 0, requestKey;
+  let visibleRequestIDs = new Set();
+  const input = node('textarea', null, composer); input.placeholder = 'Message OpenCode'; input.setAttribute('aria-label', 'Message OpenCode');
+  const controls = group(composer);
+  const submit = node('button', 'Send', controls); submit.type = 'submit';
+  const modelControl = modelPicker(composer, controls, session, current);
+  const file = node('input', null, composer); file.type = 'file'; file.accept = 'image/png,image/jpeg,image/webp,image/gif'; file.hidden = true;
+  button(controls, 'Attach image', () => file.click());
+  const attachment = group(composer);
+  const attachmentName = node('small', '', attachment);
+  function clearAttachment() { file.value = ''; attachment.hidden = true; }
+  button(attachment, 'Remove image', clearAttachment);
+  clearAttachment();
+  file.onchange = () => {
+    const image = file.files[0];
+    if (!image) { clearAttachment(); return; }
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(image.type) || image.size > 4 * 1024 * 1024) {
+      clearAttachment(); hint('Choose a PNG, JPEG, WebP, or GIF up to 4 MB.', true); return;
+    }
+    attachmentName.textContent = image.name;
+    attachment.hidden = false;
+  };
+  composer.onsubmit = e => {
+    e.preventDefault();
+    const text = input.value.trim(), image = file.files[0];
+    if ((!text && !image) || submit.disabled) return;
+    run(submit, async () => {
+      const files = image ? [{uri:await imageData(image), name:image.name, source:{type:'inline'}}] : undefined;
+      return api(base + '/prompt', { text, files });
+    }, () => { if (input.value.trim() === text) input.value = ''; clearAttachment(); enqueue(1); });
+  };
+  async function load(cursor, fresh = false) {
+    return api(base + '/message?order=desc&limit=' + (fresh ? 12 : 24) + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''), undefined, fresh);
+  }
+  function merge(result, parent) {
+    for (const m of result.data.slice().reverse()) {
+      if (m.type !== 'user' && m.type !== 'assistant') continue;
+      const signature = m.type === 'user' ? [m.text, m.files?.length] : [m.time?.completed, m.finish,
+        (m.content || []).map(p => p.type === 'text' ? p.text : [p.id, p.state?.status, p.state?.content?.length])];
+      const key = JSON.stringify(signature);
+      if (messagesById.get(m.id)?.key === key) continue;
+      const card = renderMessage(m);
+      if (!card) continue;
+      if (messagesById.has(m.id)) messagesById.get(m.id).card.replaceWith(card);
+      else parent.append(card);
+      messagesById.set(m.id, { key, card });
+    }
+  }
+  function prepend(result) {
+    const fragment = document.createDocumentFragment();
+    if (result.cursor?.next) button(fragment, 'Older messages', e => {
+      const el = e.currentTarget;
+      run(el, () => load(result.cursor.next), older => { el.remove(); prepend(older); });
+    });
+    merge(result, fragment);
+    log.prepend(fragment);
+  }
+
+  async function updateRequests() {
+    const [permissions, forms] = await Promise.allSettled([api(base + '/permission'), api(base + '/form')]);
+    if (current !== revision) return;
+    const key = JSON.stringify([permissions.value?.data, forms.value?.data]);
+    if (key === requestKey) return;
+    requestKey = key;
+    approvals.replaceChildren();
+    const pendingPermissions = permissions.value?.data || [], pendingForms = forms.value?.data || [];
+    const count = pendingPermissions.length + pendingForms.length;
+    const incomingQuestion = pendingForms.some(form => !visibleRequestIDs.has(form.id));
+    visibleRequestIDs = new Set(pendingForms.map(form => form.id));
+    requestBanner.hidden = !count;
+    if (count) {
+      requestBanner.textContent = count === 1 ? (pendingForms.length ? 'Answer question' : 'Review permission') : `Review ${count} pending requests`;
+      requestBanner.onclick = () => expandRequests(approvals.hidden);
+    }
+    renderRequests(approvals, pendingPermissions, pendingForms, () => { requestKey = undefined; enqueue(2); }, true);
+    if (incomingQuestion) { expandRequests(true); approvals.scrollTop = 0; }
+    else if (!count) expandRequests(false);
+    requestNotice.hidden = permissions.status === 'fulfilled' && forms.status === 'fulfilled';
+    requestNotice.textContent = requestNotice.hidden ? '' : 'Some requests could not be loaded. Try Refresh.';
+  }
+  function enqueue(flags) {
+    changes |= flags;
+    if (busy || queueTimer || current !== revision || !active || document.hidden) return;
+    queueTimer = setTimeout(async () => {
+      queueTimer = null;
+      if (current !== revision || !active || document.hidden) return;
+      busy = true;
+      const flags = changes;
+      changes = 0;
+      await Promise.allSettled([
+        flags & 1 ? load(null, true).then(result => {
+          if (current !== revision) return;
+          merge(result, log);
+          if (stop && messagesById.has(pendingId)) {
+            preview.textContent = pending = ''; pendingId = null; stop = false;
+          }
+        }) : null,
+        flags & 2 ? updateRequests() : null,
+      ]);
+      busy = false;
+      if (changes) enqueue(0);
+    }, 500);
+  }
+  function receive(event) {
+    let item;
+    try { item = JSON.parse(event.data); } catch { return; }
+    const data = item.data;
+    if ((data?.sessionID || data?.form?.sessionID) !== id && !(['form.replied','form.cancelled'].includes(item.type) && !data?.sessionID)) return;
+    if (item.type === 'session.text.delta') {
+      if (data.assistantMessageID !== pendingId) { pending = ''; pendingId = data.assistantMessageID; }
+      pending = (pending + data.delta).slice(-8000);
+      stop = false;
+      if (!previewTimer) previewTimer = setTimeout(() => { previewTimer = null; preview.textContent = pending; }, 350);
+    } else if (item.type === 'session.model.selected') modelControl(data.model);
+    else if (item.type.startsWith('permission.') || item.type.startsWith('form.')) enqueue(2);
+    else {
+      if (item.type === 'session.execution.started') activity.textContent = 'OpenCode is working…';
+      if (item.type === 'session.tool.called') activity.textContent = 'OpenCode is running a tool…';
+      if (item.type !== 'session.execution.started' && item.type !== 'session.tool.called') activity.textContent = 'Live updates on';
+      if (item.type === 'session.text.ended' || item.type === 'session.idle') stop = true;
+      enqueue(item.type === 'session.idle' ? 3 : 1);
+    }
+  }
+  const [messages] = await Promise.allSettled([load(), updateRequests()]);
+  if (current !== revision) return;
+  if (messages.status === 'fulfilled') prepend(messages.value);
+  else node('p', message(messages.reason), log);
+  chatLive = running => {
+    if (!running) {
+      stream?.close(); stream = null;
+      clearTimeout(queueTimer); queueTimer = null;
+      clearTimeout(previewTimer); previewTimer = null;
+      return;
+    }
+    if (stream) return;
+    const types = ['session.status','session.idle','session.execution.started','session.inbox.delivered','session.text.delta',
+      'session.text.ended','session.tool.called','session.tool.success','session.tool.failed','session.model.selected',
+      'permission.asked','permission.replied','form.created','form.replied','form.cancelled'];
+    const query = new URLSearchParams(types.map(type => ['types', type]));
+    activity.textContent = 'Connecting to live updates…';
+    stream = new EventSource('/api/event?' + query);
+    stream.onmessage = receive;
+    stream.onopen = () => { activity.textContent = 'Live updates on'; enqueue(3); };
+    stream.onerror = () => { activity.textContent = 'Live connection interrupted. Reconnecting…'; };
+  };
+  chatLive(active && !document.hidden);
+}
+
+function modelPicker(composer, controls, chat, generation) {
+  const toggle = button(controls, 'Model', open);
+  toggle.setAttribute('aria-expanded', 'false');
+  const pane = node('div', null, composer);
+  pane.hidden = true;
+  let selected = chat.model, catalog = [], selectionVersion = 0;
+  function update(model) {
+    selected = chat.model = model;
+    selectionVersion++;
+    const info = selected && catalog.find(m => m.id === selected.id && m.providerID === selected.providerID);
+    toggle.textContent = selected ? 'Model: ' + (info?.name || selected.id) + (selected.variant ? ' · ' + selected.variant : '') : 'Choose model';
+  }
+  update(selected);
+  function open(e) {
+    if (!pane.hidden) { close(); return; }
+    const version = selectionVersion;
+    run(e.currentTarget, () => Promise.all([
+      api('/api/model?' + locationQuery(chat.location?.directory)),
+      api(pathFor(chat.id)),
+    ]), ([models, latest]) => {
+      catalog = models.data.filter(m => m.enabled).sort((a,b) => a.name.localeCompare(b.name));
+      update(version === selectionVersion ? latest.data.model : selected);
+      pane.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+      if (!catalog.length) { node('p', 'No enabled models are available for this folder.', pane); return; }
+      const picker = node('select', null, node('label', 'Available models ', pane));
+      node('option', 'Select a model', picker).value = '';
+      const variantLabel = node('label', 'Variant ', pane);
+      const variant = node('select', null, variantLabel);
+      catalog.forEach((item, i) => {
+        const option = node('option', `${item.name} (${item.providerID})`, picker);
+        option.value = String(i);
+        if (item.id === selected?.id && item.providerID === selected?.providerID) option.selected = true;
+      });
+      const apply = button(pane, 'Use model', event => {
+        const item = catalog[picker.value];
+        if (!item || generation !== revision) return;
+        const model = {id:item.id, providerID:item.providerID, variant:variant.value || undefined};
+        run(event.currentTarget, () => api(pathFor(chat.id) + '/model', {model}), () => { update(model); close(); });
+      });
+      function options() {
+        const item = catalog[picker.value];
+        variant.replaceChildren();
+        node('option', 'Default', variant).value = '';
+        for (const v of item?.variants || []) node('option', v.id, variant).value = v.id;
+        variantLabel.hidden = variant.options.length === 1;
+        apply.disabled = !item;
+      }
+      picker.onchange = options;
+      options();
+      if (selected?.variant && !variantLabel.hidden) variant.value = selected.variant;
+    });
+  }
+  function close() { pane.replaceChildren(); pane.hidden = true; toggle.setAttribute('aria-expanded', 'false'); }
+  return update;
+}
+
+function imageData(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reader.onabort = () => reject(Object.assign(new Error(), {code:'image-read'}));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderMessage(m) {
+  const card = node('article');
+  card.className = 'chat-message';
+  node('h2', m.type === 'user' ? 'You' : 'OpenCode', card);
+  if (m.type === 'user') {
+    if (m.text) node('p', m.text, card).className = 'text';
+    for (const file of m.files || []) addImage(card, file);
+  } else {
+    for (const part of m.content || []) {
+      if (part.type === 'text' && part.text) node('p', part.text, card).className = 'text';
+      if (part.type !== 'tool') continue;
+      const tool = node('details', null, card);
+      node('summary', (part.name || 'Tool') + ' · ' + (part.state?.status || 'running'), tool);
+      tool.addEventListener('toggle', () => {
+        if (!tool.open || tool.childNodes.length !== 1) return;
+        const output = Array.isArray(part.state?.content) ? part.state.content : [];
+        for (const item of output) {
+          if (item.type === 'text') {
+            const value = typeof item.text === 'string' ? item.text : '';
+            const text = node('p', '', tool);
+            text.className = 'text';
+            let offset = 0;
+            function more() {
+              text.append(document.createTextNode(value.slice(offset, offset + 6000)));
+              offset += 6000;
+              if (offset < value.length) button(tool, 'Show more output', e => { e.currentTarget.remove(); more(); });
+            }
+            more();
+          } else if (item.type === 'file') addImage(tool, item);
+        }
+        if (!output.length) node('small', 'No output to show yet.', tool);
+      });
+    }
+  }
+  return card.childNodes.length > 1 ? card : null;
+}
+
+function addImage(parent, file) {
+  const mime = file.mime;
+  if (!/^image\/(png|jpeg|webp|avif|gif)$/.test(mime)) return;
+  const uri = file.uri || file.source?.uri;
+  const inline = typeof file.data === 'string' && !!file.data;
+  let url;
+  if (typeof uri === 'string') {
+    try {
+      const parsed = new URL(uri, location.href);
+      if (parsed.origin === location.origin && /^\/api\/experimental\/(media|blob)\//.test(parsed.pathname)) url = parsed.href;
+      else if (uri.startsWith('data:' + mime + ';base64,')) url = uri;
+    } catch { /* unsupported attachment source */ }
+  }
+  if (!url && !inline) { node('small', 'This image source is not supported.', parent); return; }
+  button(parent, 'Show image', e => {
+    const img = node('img');
+    img.alt = file.name || 'Session image';
+    img.decoding = 'async';
+    img.onerror = () => img.replaceWith(node('small', 'Image could not load.'));
+    img.src = url || 'data:' + mime + ';base64,' + file.data;
+    e.currentTarget.replaceWith(img);
+  });
+}
+
+async function requests(current) {
+  const row = header('Pending requests');
+  const label = node('label', 'Laptop folder ', page);
+  const folder = node('input', null, label); folder.value = requestDirectory; folder.placeholder = 'Default folder';
+  button(row, 'Check folder', () => { requestDirectory = folder.value.trim(); show('requests'); });
+  node('p', 'Checks one folder at a time. Opening a chat also shows requests for that chat and sets the folder here.', page);
+  const query = requestDirectory ? '?location%5Bdirectory%5D=' + encodeURIComponent(requestDirectory) : '';
+  const [permissions, forms] = await Promise.all([api('/api/permission/request' + query), api('/api/form' + query)]);
+  if (current !== revision) return;
+  renderRequests(page, permissions.data, forms.data, (confirmation) => {
+    show('requests');
+    if (confirmation) answerHint(confirmation);
+  });
+  if (!permissions.data.length && !forms.data.length) node('p', 'No pending requests in this folder.', page);
+}
+
+function renderRequests(parent, permissions, forms, refresh, questionsFirst = false) {
+  if (questionsFirst) for (const form of forms) renderForm(parent, form, refresh);
+  for (const req of permissions) {
+    const card = node('article', null, parent);
+    node('h2', 'Permission: ' + req.action, card);
+    if (req.message) node('p', req.message, card).className = 'text';
+    if (req.resources.length) node('p', req.resources.join('\n'), card).className = 'text';
+    const row = group(card);
+    const reply = (el, decision) => run(el, () => api(pathFor(req.sessionID) + '/permission/' + encodeURIComponent(req.id) + '/reply', { decision }), refresh);
+    button(row, 'Allow once', e => reply(e.currentTarget, 'once'));
+    button(row, 'Deny', e => reply(e.currentTarget, 'reject'));
+  }
+  if (!questionsFirst) for (const form of forms) renderForm(parent, form, refresh);
+}
+
+function renderForm(parent, request, refresh) {
+  const card = node('article', null, parent);
+  node('h2', request.title, card);
+  const form = node('form', null, card);
+  const isQuestion = request.metadata?.kind === 'question';
+  const fields = [];
+  for (const f of request.fields) {
+    if (f.hidden) continue;
+    const wrap = node('div', null, form);
+    const label = node('label', f.title || f.key, wrap);
+    if (f.description) node('small', f.description, label);
+    let el, read;
+    if (isQuestion && (f.type === 'multiselect' || f.type === 'string') && f.options?.length) {
+      const choices = f.options.map((opt, i) => {
+        const optionLabel = node('label', null, wrap);
+        optionLabel.className = 'answer-choice';
+        const control = node('input', null, optionLabel);
+        control.type = f.type === 'multiselect' ? 'checkbox' : 'radio';
+        control.name = 'answer-' + fields.length;
+        control.value = String(i);
+        node('span', opt.label + (opt.description ? ' — ' + opt.description : ''), optionLabel);
+        control.checked = Array.isArray(f.default) ? f.default.includes(opt.value) : f.default === opt.value;
+        return control;
+      });
+      const custom = f.custom ? node('input', null, node('label', 'Or type your answer ', wrap)) : null;
+      read = () => {
+        const values = choices.filter(c => c.checked).map(c => f.options[c.value].value);
+        const extra = custom?.value.trim();
+        return f.type === 'multiselect' ? values.concat(extra ? [extra] : []) : extra || values[0];
+      };
+    } else if (f.type === 'multiselect' || f.type === 'boolean' || (f.type === 'string' && f.options?.length)) {
+      el = node('select', null, label);
+      el.multiple = f.type === 'multiselect';
+      if (!el.multiple) node('option', 'Choose…', el).value = '';
+      const options = f.type === 'boolean' ? [{value:true, label:'Yes'},{value:false,label:'No'}] : f.options;
+      options.forEach((opt, i) => {
+        const item = node('option', opt.description ? opt.label + ' — ' + opt.description : opt.label, el);
+        item.value = String(i);
+        item.selected = el.multiple ? (f.default || []).includes(opt.value) : f.default === opt.value;
+      });
+      let custom;
+      if (f.custom) { custom = node('input', null, node('label', 'Or enter another option ', wrap)); }
+      read = () => {
+        const extra = custom?.value.trim();
+        if (el.multiple) return [...el.selectedOptions].map(o => options[o.value].value).concat(extra ? [extra] : []);
+        return extra || (el.value === '' ? undefined : options[el.value].value);
+      };
+    } else if (['string','number','integer'].includes(f.type)) {
+      el = node('input', null, label);
+      if (f.type !== 'string') {
+        el.type = 'number'; el.step = f.type === 'integer' ? '1' : 'any';
+        if (Number.isFinite(f.minimum)) el.min = f.minimum;
+        if (Number.isFinite(f.maximum)) el.max = f.maximum;
+      } else {
+        if (f.minLength != null && f.minLength <= 2147483647) el.minLength = f.minLength;
+        if (f.maxLength != null && f.maxLength <= 2147483647) el.maxLength = f.maxLength;
+      }
+      el.placeholder = f.placeholder || ''; if (f.default != null) el.value = f.default;
+      read = () => el.value === '' ? undefined : (f.type === 'string' ? el.value : el.valueAsNumber);
+    } else {
+      node('p', 'This question requires a plugin control. Answer it on the laptop.', wrap);
+      read = () => undefined;
+    }
+    fields.push({ f, wrap, read });
+  }
+  function answer() {
+    const values = Object.create(null);
+    const raw = Object.create(null);
+    for (const {f, read} of fields) raw[f.key] = read();
+    for (const {f, wrap} of fields) {
+      wrap.hidden = (f.when || []).some(w => w.op === 'eq' ? raw[w.key] !== w.value : raw[w.key] === w.value);
+      for (const control of wrap.querySelectorAll('input,select')) control.disabled = wrap.hidden;
+      if (!wrap.hidden && raw[f.key] !== undefined) values[f.key] = raw[f.key];
+    }
+    return values;
+  }
+  form.oninput = answer;
+  const submit = node('button', 'Submit answers', form); submit.type = 'submit';
+  form.onsubmit = async e => {
+    e.preventDefault(); if (submit.disabled) return;
+    const values = answer();
+    for (const {f, wrap} of fields) {
+      if (wrap.hidden) continue;
+      const value = values[f.key];
+      const count = value?.length || 0;
+      const needsAnswer = f.required || (isQuestion && f.options?.length);
+      if ((needsAnswer && (value === undefined || (Array.isArray(value) && !count))) || (Array.isArray(value) && (count < (f.minItems || 0) || count > (f.maxItems ?? Infinity)))) {
+        answerHint('Select an answer for ' + (f.title || f.key) + '.', true); return;
+      }
+    }
+    const generation = revision;
+    const path = pathFor(request.sessionID) + '/form/' + encodeURIComponent(request.id);
+    submit.disabled = true;
+    answerHint('Sending answer…');
+    try {
+      await api(path + '/reply', { answer: values }, false, 204);
+      if (revision !== generation) return;
+      refresh('Answer sent.');
+      answerHint('Answer sent.');
+    } catch (err) {
+      // If the POST response was lost, verify whether the server recorded these answers.
+      let recorded = false;
+      if (err.status == null || err.status === 409) {
+        try {
+          const result = await api(path);
+          const accepted = result?.data?.state;
+          recorded = accepted?.status === 'answered' && Object.entries(values).every(([key, value]) =>
+            JSON.stringify(accepted.answer?.[key]) === JSON.stringify(value));
+        } catch { /* Report the original failure. */ }
+      }
+      if (revision !== generation) return;
+      if (recorded) { refresh('Answer sent.'); answerHint('Answer sent.'); }
+      else answerHint('Answer not sent. ' + message(err), true);
+    } finally {
+      if (submit.isConnected) submit.disabled = false;
+    }
+  };
+  answer();
+}
+for (const name of tabs) document.querySelector('#' + name).onclick = () => show(name);
+show('sessions');
+</script>
+</body>
+</html>

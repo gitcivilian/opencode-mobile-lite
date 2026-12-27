@@ -1,0 +1,7 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp"
+    android:height="48dp" android:viewportWidth="420" android:viewportHeight="420">
+    <!-- OpenCode's official dark square mark, centered on its dark background. -->
+    <path android:fillColor="#0C0C0C" android:pathData="M0,0H420V420H0Z" />
+    <path android:fillColor="#4B4B4B" android:pathData="M270,300H150V180H270Z" />
+    <path android:fillColor="#EEEEEE" android:fillType="evenOdd" android:pathData="M90,60H330V360H90Z M150,120H270V300H150Z" />
+</vector>
